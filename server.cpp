@@ -13,9 +13,14 @@
 #include <sys/socket.h>
 #include <netinet/ip.h>
 // C++
-#include <vector>
 #include <string>
-#include <map>
+#include <vector>
+// proj
+#include "hashtable.h"
+
+
+#define container_of(ptr, T, member) \
+    ((T *)( (char *)ptr - offsetof(T, member) ))
 
 
 static void msg(const char *msg) {
@@ -88,8 +93,6 @@ static Conn *handle_accept(int fd) {
         ntohs(client_addr.sin_port)
     );
 
-    
-
     // set the new connection fd to nonblocking mode
     fd_set_nb(connfd);
 
@@ -111,7 +114,8 @@ static bool read_u32(const uint8_t *&cur, const uint8_t *end, uint32_t &out) {
     return true;
 }
 
-static bool read_str(const uint8_t *&cur, const uint8_t *end, size_t n, std::string &out) {
+static bool
+read_str(const uint8_t *&cur, const uint8_t *end, size_t n, std::string &out) {
     if (cur + n > end) {
         return false;
     }
@@ -120,86 +124,142 @@ static bool read_str(const uint8_t *&cur, const uint8_t *end, size_t n, std::str
     return true;
 }
 
-static int32_t parse_req(const uint8_t *data, size_t size, std::vector<std::string> &out){
-    const uint8_t *end = data+size;
+static int32_t
+parse_req(const uint8_t *data, size_t size, std::vector<std::string> &out) {
+    const uint8_t *end = data + size;
     uint32_t nstr = 0;
-    if(read_u32(data,end,nstr)) return -1;
-    if(nstr > k_max_args) return -1;
+    if (!read_u32(data, end, nstr)) {
+        return -1;
+    }
+    if (nstr > k_max_args) {
+        return -1;  // safety limit
+    }
 
-    while(out.size() < nstr){
+    while (out.size() < nstr) {
         uint32_t len = 0;
-        if(!read_u32(data,end,len)){
+        if (!read_u32(data, end, len)) {
             return -1;
         }
         out.push_back(std::string());
-        if(!read_str(data,end,len,out.back())){
+        if (!read_str(data, end, len, out.back())) {
             return -1;
         }
     }
-    if(data != end){
-        return -1;
+    if (data != end) {
+        return -1;  // trailing garbage
     }
     return 0;
 }
 
+// Response::status
 enum {
     RES_OK = 0,
     RES_ERR = 1,    // error
     RES_NX = 2,     // key not found
 };
 
-static std::map<std::string , std::string> g_data;
+// +--------+---------+
+// | status | data... |
+// +--------+---------+
+struct Response {
+    uint32_t status = 0;
+    std::vector<uint8_t> data;
+};
 
-static void do_request(
-    std::vector<std::string> &cmd,
-    std::vector<uint8_t> &out
-) {
-    if (cmd.size() == 2 && cmd[0] == "get") {
+// global states
+static struct {
+    HMap db;    // top-level hashtable
+} g_data;
 
-        auto it = g_data.find(cmd[1]);
+// KV pair for the top-level hashtable
+struct Entry {
+    struct HNode node;  // hashtable node
+    std::string key;
+    std::string val;
+};
 
-        if (it == g_data.end()) {
-            make_response(out, RES_NX);
-            return;
-        }
+// equality comparison for `struct Entry`
+static bool entry_eq(HNode *lhs, HNode *rhs) {
+    struct Entry *le = container_of(lhs, struct Entry, node);
+    struct Entry *re = container_of(rhs, struct Entry, node);
+    return le->key == re->key;
+}
 
-        make_response(out, RES_OK, it->second);
+// FNV hash
+static uint64_t str_hash(const uint8_t *data, size_t len) {
+    uint32_t h = 0x811C9DC5;
+    for (size_t i = 0; i < len; i++) {
+        h = (h + data[i]) * 0x01000193;
     }
+    return h;
+}
 
-    else if (cmd.size() == 3 && cmd[0] == "set") {
-
-        g_data[cmd[1]].swap(cmd[2]);
-
-        make_response(out, RES_OK);
+static void do_get(std::vector<std::string> &cmd, Response &out) {
+    // a dummy `Entry` just for the lookup
+    Entry key;
+    key.key.swap(cmd[1]);
+    key.node.hcode = str_hash((uint8_t *)key.key.data(), key.key.size());
+    // hashtable lookup
+    HNode *node = hm_lookup(&g_data.db, &key.node, &entry_eq);
+    if (!node) {
+        out.status = RES_NX;
+        return;
     }
+    // copy the value
+    const std::string &val = container_of(node, Entry, node)->val;
+    assert(val.size() <= k_max_msg);
+    out.data.assign(val.begin(), val.end());
+}
 
-    else if (cmd.size() == 2 && cmd[0] == "del") {
-
-        g_data.erase(cmd[1]);
-
-        make_response(out, RES_OK);
-    }
-
-    else {
-        make_response(out, RES_ERR);
+static void do_set(std::vector<std::string> &cmd, Response &) {
+    // a dummy `Entry` just for the lookup
+    Entry key;
+    key.key.swap(cmd[1]);
+    key.node.hcode = str_hash((uint8_t *)key.key.data(), key.key.size());
+    // hashtable lookup
+    HNode *node = hm_lookup(&g_data.db, &key.node, &entry_eq);
+    if (node) {
+        // found, update the value
+        container_of(node, Entry, node)->val.swap(cmd[2]);
+    } else {
+        // not found, allocate & insert a new pair
+        Entry *ent = new Entry();
+        ent->key.swap(key.key);
+        ent->node.hcode = key.node.hcode;
+        ent->val.swap(cmd[2]);
+        hm_insert(&g_data.db, &ent->node);
     }
 }
 
-static void make_response(std::vector<uint8_t> &out, uint32_t status, const std::string &data = "") {
-   
-    uint32_t resp_len = 4 + (uint32_t)data.size();
-
-    buf_append(out, (const uint8_t *)&resp_len, 4);
-
-    buf_append(out, (const uint8_t *)&status, 4);
-
-    if (!data.empty()) {
-        buf_append(
-            out,
-            (const uint8_t *)data.data(),
-            data.size()
-        );
+static void do_del(std::vector<std::string> &cmd, Response &) {
+    // a dummy `Entry` just for the lookup
+    Entry key;
+    key.key.swap(cmd[1]);
+    key.node.hcode = str_hash((uint8_t *)key.key.data(), key.key.size());
+    // hashtable delete
+    HNode *node = hm_delete(&g_data.db, &key.node, &entry_eq);
+    if (node) { // deallocate the pair
+        delete container_of(node, Entry, node);
     }
+}
+
+static void do_request(std::vector<std::string> &cmd, Response &out) {
+    if (cmd.size() == 2 && cmd[0] == "get") {
+        return do_get(cmd, out);
+    } else if (cmd.size() == 3 && cmd[0] == "set") {
+        return do_set(cmd, out);
+    } else if (cmd.size() == 2 && cmd[0] == "del") {
+        return do_del(cmd, out);
+    } else {
+        out.status = RES_ERR;       // unrecognized command
+    }
+}
+
+static void make_response(const Response &resp, std::vector<uint8_t> &out) {
+    uint32_t resp_len = 4 + (uint32_t)resp.data.size();
+    buf_append(out, (const uint8_t *)&resp_len, 4);
+    buf_append(out, (const uint8_t *)&resp.status, 4);
+    buf_append(out, resp.data.data(), resp.data.size());
 }
 
 // process 1 request if there is enough data
@@ -221,15 +281,16 @@ static bool try_one_request(Conn *conn) {
     }
     const uint8_t *request = &conn->incoming[4];
 
-    //got one request , do some application logic
+    // got one request, do some application logic
     std::vector<std::string> cmd;
     if (parse_req(request, len, cmd) < 0) {
         msg("bad request");
         conn->want_close = true;
         return false;   // want close
     }
-
-    do_request(cmd, conn->outgoing);
+    Response resp;
+    do_request(cmd, resp);
+    make_response(resp, conn->outgoing);
 
     // application logic done! remove the request message.
     buf_consume(conn->incoming, 4 + len);
