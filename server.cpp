@@ -148,40 +148,58 @@ enum {
     RES_NX = 2,     // key not found
 };
 
-struct Response{
-    uint32_t status = 0;
-    std::vector<uint8_t> data;
-};
-
-
 static std::map<std::string , std::string> g_data;
 
-static void do_request(std::vector<std::string> &cmd , Response &out){
-    if (cmd.size() == 2 && cmd[0] == "get"){
+static void do_request(
+    std::vector<std::string> &cmd,
+    std::vector<uint8_t> &out
+) {
+    if (cmd.size() == 2 && cmd[0] == "get") {
+
         auto it = g_data.find(cmd[1]);
-        if(it == g_data.end()){
-            out.status = RES_NX;
+
+        if (it == g_data.end()) {
+            make_response(out, RES_NX);
             return;
         }
-        const std::string &val = it->second;
-        out.data.assign(val.begin(),val.end());
-    }
-    else if(cmd.size() == 3 && cmd[0] == "set"){
-        g_data[cmd[1]].swap(cmd[2]);
-    } 
-    else if(cmd.size() == 2 && cmd[0] == "del") {
-        g_data.erase(cmd[1]);
-    } 
-    else {
-        out.status = RES_ERR;       // unrecognized command
-    } 
-}  
 
-static void make_response(const Response &resp, std::vector<uint8_t> &out){
-    uint32_t resp_len = 4 + (uint32_t)resp.data.size();
+        make_response(out, RES_OK, it->second);
+    }
+
+    else if (cmd.size() == 3 && cmd[0] == "set") {
+
+        g_data[cmd[1]].swap(cmd[2]);
+
+        make_response(out, RES_OK);
+    }
+
+    else if (cmd.size() == 2 && cmd[0] == "del") {
+
+        g_data.erase(cmd[1]);
+
+        make_response(out, RES_OK);
+    }
+
+    else {
+        make_response(out, RES_ERR);
+    }
+}
+
+static void make_response(std::vector<uint8_t> &out, uint32_t status, const std::string &data = "") {
+   
+    uint32_t resp_len = 4 + (uint32_t)data.size();
+
     buf_append(out, (const uint8_t *)&resp_len, 4);
-    buf_append(out, (const uint8_t *)&resp.status, 4);
-    buf_append(out, resp.data.data(), resp.data.size());  
+
+    buf_append(out, (const uint8_t *)&status, 4);
+
+    if (!data.empty()) {
+        buf_append(
+            out,
+            (const uint8_t *)data.data(),
+            data.size()
+        );
+    }
 }
 
 // process 1 request if there is enough data
@@ -210,9 +228,8 @@ static bool try_one_request(Conn *conn) {
         conn->want_close = true;
         return false;   // want close
     }
-    Response resp;
-    do_request(cmd, resp);
-    make_response(resp, conn->outgoing);
+
+    do_request(cmd, conn->outgoing);
 
     // application logic done! remove the request message.
     buf_consume(conn->incoming, 4 + len);
