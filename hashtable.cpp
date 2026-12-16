@@ -2,14 +2,17 @@
 #include <stdlib.h>     // calloc(), free()
 #include "hashtable.h"
 
-static void h_init(HTab *htab, size_t n){
-    assert(n > 0 && ((n-1) & n) == 0);
-    htab->tab = (HNode **)calloc(n,sizeof(HNode *));
-    htab->mask = n-1;
+
+// n must be a power of 2
+static void h_init(HTab *htab, size_t n) {
+    assert(n > 0 && ((n - 1) & n) == 0);
+    htab->tab = (HNode **)calloc(n, sizeof(HNode *));
+    htab->mask = n - 1;
     htab->size = 0;
 }
 
-static void h_insert(HTab *htab , HNode *node){
+// hashtable insertion
+static void h_insert(HTab *htab, HNode *node) {
     size_t pos = node->hcode & htab->mask;
     HNode *next = htab->tab[pos];
     node->next = next;
@@ -17,24 +20,29 @@ static void h_insert(HTab *htab , HNode *node){
     htab->size++;
 }
 
-static HNode **h_lookup(HTab *htab, HNode *key, bool (*eq)(HNode *, HNode*)){
-    if(!htab->tab){
+// hashtable look up subroutine.
+// Pay attention to the return value. It returns the address of
+// the parent pointer that owns the target node,
+// which can be used to delete the target node.
+static HNode **h_lookup(HTab *htab, HNode *key, bool (*eq)(HNode *, HNode *)) {
+    if (!htab->tab) {
         return NULL;
     }
-    size_t pos = key->hcode & htab->mask ;
-    HNode **from = &htab->tab[pos];
-    for(HNode *cur; (cur = *from) != NULL; from = &cur->next){
-        if(cur->hcode == key->hcode && eq(cur,key)){
-            return from;
+
+    size_t pos = key->hcode & htab->mask;
+    HNode **from = &htab->tab[pos];     // incoming pointer to the target
+    for (HNode *cur; (cur = *from) != NULL; from = &cur->next) {
+        if (cur->hcode == key->hcode && eq(cur, key)) {
+            return from;                // may be a node, may be a slot
         }
     }
-
     return NULL;
 }
 
-static HNode *h_detach(HTab *htab, HNode **from){
-    HNode *node = *from;
-    *from = node->next;
+// remove a node from the chain
+static HNode *h_detach(HTab *htab, HNode **from) {
+    HNode *node = *from;    // the target node
+    *from = node->next;     // update the incoming pointer to the target
     htab->size--;
     return node;
 }
@@ -80,7 +88,7 @@ HNode *hm_lookup(HMap *hmap, HNode *key, bool (*eq)(HNode *, HNode *)) {
 
 const size_t k_max_load_factor = 8;
 
-void hm_insert(HMap *hmap, HNode *node){
+void hm_insert(HMap *hmap, HNode *node) {
     if (!hmap->newer.tab) {
         h_init(&hmap->newer, 4);    // initialize it if empty
     }
@@ -114,4 +122,19 @@ void hm_clear(HMap *hmap) {
 
 size_t hm_size(HMap *hmap) {
     return hmap->newer.size + hmap->older.size;
+}
+
+static bool h_foreach(HTab *htab, bool (*f)(HNode *, void *), void *arg) {
+    for (size_t i = 0; htab->mask != 0 && i <= htab->mask; i++) {
+        for (HNode *node = htab->tab[i]; node != NULL; node = node->next) {
+            if (!f(node, arg)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+void hm_foreach(HMap *hmap, bool (*f)(HNode *, void *), void *arg) {
+    h_foreach(&hmap->newer, f, arg) && h_foreach(&hmap->older, f, arg);
 }
