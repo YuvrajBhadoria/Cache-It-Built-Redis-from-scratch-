@@ -19,10 +19,10 @@
 #include <vector>
 // proj
 #include "common.h"
-#include "hashtable.h"
-#include "zset.h"
+#include "./hashtable/hashtable.h"
+#include "zset/zset.h"
 #include "list.h"
-#include "heap.h"
+#include "heap/heap.h"
 #include "thread/thread_pool.h"
 
 
